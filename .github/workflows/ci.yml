@@ -1,0 +1,101 @@
+name: CI - Checks and Terraform Plan
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Python syntax checks
+        run: |
+          python -m py_compile backend/app.py
+          python -m py_compile functions/photo_processor.py
+
+      - name: JavaScript syntax check
+        run: node --check frontend/app.js
+
+      - name: Application smoke tests
+        run: |
+          python - <<'PY'
+          from backend.app import app
+          c = app.test_client()
+          assert c.get("/health").status_code == 200
+          assert c.get("/").status_code == 200
+          assert c.get("/static/style.css").status_code == 200
+          assert c.get("/static/app.js").status_code == 200
+          assert c.get("/static/msal-browser.min.js").status_code == 200
+          assert c.get("/api/photos").status_code == 401
+          print("All application checks passed.")
+          PY
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+
+      - name: Terraform validation
+        run: |
+          for stack in bootstrap aws azure identity; do
+            terraform -chdir=infra/$stack init -backend=false
+            terraform -chdir=infra/$stack validate
+          done
+
+  terraform-plan:
+    needs: checks
+    if: github.event.repository.private == true && github.event.pull_request.head.repo.full_name == github.repository && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_CLI: "false"
+      ARM_RESOURCE_PROVIDER_REGISTRATIONS: "none"
+      ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      TF_VAR_photo_bucket: ${{ vars.PHOTO_BUCKET }}
+      TF_VAR_entra_tenant_id: ${{ vars.AZURE_TENANT_ID }}
+      TF_VAR_entra_api_client_id: ${{ vars.ENTRA_API_CLIENT_ID }}
+      TF_VAR_entra_frontend_client_id: ${{ vars.ENTRA_FRONTEND_CLIENT_ID }}
+      TF_VAR_entra_api_scope: ${{ vars.ENTRA_API_SCOPE }}
+      TF_VAR_ga_measurement_id: ${{ vars.GA_MEASUREMENT_ID }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+
+      - name: AWS authentication via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: AWS Terraform plan
+        run: |
+          terraform -chdir=infra/aws init -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          terraform -chdir=infra/aws plan -refresh=false -input=false -no-color
+
+      - name: Azure Terraform plan via OIDC
+        run: |
+          terraform -chdir=infra/azure init -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          terraform -chdir=infra/azure plan -refresh=false -input=false -no-color

@@ -1,0 +1,72 @@
+name: CD - Multi-cloud Deployment
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event.repository.private == true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: AWS authentication via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Deploy AWS Lambda
+        run: |
+          zip -j "$RUNNER_TEMP/processor.zip" functions/photo_processor.py
+          aws lambda update-function-code \
+            --function-name "${{ vars.LAMBDA_NAME }}" \
+            --zip-file "fileb://$RUNNER_TEMP/processor.zip" \
+            --query LastUpdateStatus
+          aws lambda wait function-updated \
+            --function-name "${{ vars.LAMBDA_NAME }}"
+
+      - name: Azure authentication via OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_DEPLOY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build deployment package
+        run: |
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          with zipfile.ZipFile("app.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              z.write("backend/app.py", "app.py")
+              z.write("backend/requirements.txt", "requirements.txt")
+              for file in Path("frontend").rglob("*"):
+                  if file.is_file():
+                      z.write(file, file.as_posix())
+          PY
+
+      - name: Deploy Azure Web App
+        run: |
+          az webapp deploy \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --name "${{ vars.AZURE_WEBAPP_NAME }}" \
+            --src-path app.zip \
+            --type zip
+
+      - name: Verify live application
+        run: |
+          curl --fail --retry 10 --retry-all-errors --retry-delay 10 "${{ vars.WEBAPP_URL }}/health"
+          curl --fail --retry 5 --retry-all-errors "${{ vars.WEBAPP_URL }}/" -o /dev/null
