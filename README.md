@@ -211,5 +211,6 @@ AI tools were used to assist with development and troubleshooting.
 
 ## 7. Demo Video
 
-Video link will be added before submission.
+[Watch the project demo on YouTube](https://youtu.be/BvgC2EJTtpE)
+
 
